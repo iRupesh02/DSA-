@@ -435,6 +435,63 @@ function assignNewQuestionsInWindow(windowDays, start, s) {
   Object.keys(qDay).forEach(id => { dsaDays = Math.max(dsaDays, qDay[id]); });
   return { qDay, dsaDays };
 }
+function revisionKey(id, off, cal) { return cal === 'core' ? id + '|c|' + off : id + '|' + off; }
+/** Schedule D+1/3/7/21 revisions from first-solve days on a given calendar (DSA or core). */
+function scheduleRevisions(fromMap, start, s, cal) {
+  const we = d => isWeekendDay(d, start, s);
+  const budget = d => studyBudgetMinutes(d, start, s);
+  const target = {}, load = {};
+  const revisions = [];
+  let pending = 0;
+  const addRevs = (q, d0) => REV_OFFSETS.forEach((off, i) => {
+    const [a, b] = REV_WIN[off] || [off, off];
+    let best = d0 + off, bd = Infinity;
+    for (let x = d0 + a; x <= d0 + b; x++) if (we(x) && (load[x] || 0) + s.minRev <= budget(x) * WE_REV_SHARE) { const dd = Math.abs(x - (d0 + off)) + (x < d0 + off ? 0.5 : 0); if (dd < bd) { bd = dd; best = x; } }
+    load[best] = (load[best] || 0) + s.minRev;
+    const r = { id: q.id, off, n: i + 1, key: revisionKey(q.id, off, cal), from: d0, ideal: d0 + off, lo: d0 + a, hi: d0 + b, day: 0, cal };
+    revisions.push(r); (target[best] = target[best] || []).push(r); pending++;
+  });
+  Object.keys(fromMap).forEach(id => {
+    const d0 = fromMap[id];
+    if (d0 && QBY[id]) addRevs(QBY[id], d0);
+  });
+  const hasFutureTargets = d => Object.keys(target).some(k => +k >= d && (target[k] || []).length);
+  const dayStats = [];
+  for (let d = 1; d < 3000 && (pending > 0 || hasFutureTargets(d)); d++) {
+    const B = budget(d); let used = 0, nRev = 0, mRev = 0;
+    const T = (target[d] || []).sort((x, y) => x.hi - y.hi || x.from - y.from);
+    delete target[d];
+    for (const r of T) {
+      if (r.hi <= d || used + s.minRev <= B) { r.day = d; used += s.minRev; mRev += s.minRev; nRev++; pending--; }
+      else (target[d + 1] = target[d + 1] || []).push(r);
+    }
+    if (nRev) dayStats.push({ d, nRev, mRev, budget: B, min: used, wd: wdOfDay(d, start, s), we: we(d) });
+    if (pending === 0 && !hasFutureTargets(d + 1)) break;
+  }
+  const lastRevDay = revisions.reduce((m, r) => Math.max(m, r.day || 0), 0);
+  return { revisions, dayStats, lastRevDay };
+}
+function mergeCoreRevisionDays(planDays, revDayStats, start, s) {
+  const byD = {};
+  planDays.forEach(x => { byD[x.d] = x; });
+  revDayStats.forEach(rd => {
+    if (byD[rd.d]) {
+      byD[rd.d].nRev = (byD[rd.d].nRev || 0) + rd.nRev;
+      byD[rd.d].mRev = (byD[rd.d].mRev || 0) + rd.mRev;
+      byD[rd.d].min = (byD[rd.d].min || 0) + rd.mRev;
+    } else {
+      byD[rd.d] = { d: rd.d, wd: rd.wd, we: rd.we, budget: rd.budget, min: rd.min, nCore: 0, nRev: rd.nRev, mRev: rd.mRev };
+    }
+  });
+  return Object.keys(byD).map(k => byD[+k]).sort((a, b) => a.d - b.d);
+}
+function attachCoreRevisions(coreDay, planDays, start, s, newWindowDays) {
+  const { revisions, dayStats, lastRevDay } = scheduleRevisions(coreDay, start, s, 'core');
+  const days = mergeCoreRevisionDays(planDays, dayStats, start, s);
+  const lastPlan = planDays.length ? planDays[planDays.length - 1].d : 0;
+  const coreLastDay = Math.max(newWindowDays || lastPlan, lastRevDay, lastPlan);
+  return { coreDay, days, coreLastDay, coreRevisions: revisions };
+}
 function newMinutesExceedDailyBudget(qDay, windowDays, start, s) {
   const load = {};
   Q.forEach(q => {
@@ -551,7 +608,8 @@ function simulateCore(windowDays) {
   const fixedWindow = windowDays != null && start;
   if (fixedWindow) {
     const out = assignCoreInWindow(windowDays, start, s);
-    return { ...out, windowTight: coreMinutesExceedBudget(out.coreDay, windowDays, start, s) };
+    const withRev = attachCoreRevisions(out.coreDay, out.days, start, s, windowDays);
+    return { ...withRev, windowTight: coreMinutesExceedBudget(out.coreDay, windowDays, start, s) };
   }
   const we = d => isWeekendDay(d, start, s);
   const budget = d => studyBudgetMinutes(d, start, s);
@@ -567,7 +625,8 @@ function simulateCore(windowDays) {
     }
     days.push({ d, wd: wdOfDay(d, start, s), we: we(d), budget: B, min: used, nCore });
   }
-  return { coreDay, days, coreLastDay: days.length, windowTight: false };
+  const withRev = attachCoreRevisions(coreDay, days, start, s, null);
+  return { ...withRev, windowTight: false };
 }
 function buildSchedule() {
   const s = state.settings;
@@ -597,7 +656,8 @@ function buildSchedule() {
     coreCalendarEnd = coreEnd;
     coreSim = simulateCore(coreEndDay);
   } else coreSim = simulateCore(null);
-  const { coreDay, days: coreDaysArr, coreLastDay, windowTight: coreWindowTight } = coreSim;
+  const { coreDay, days: coreDaysArr, coreLastDay, coreRevisions, windowTight: coreWindowTight } = coreSim;
+  if (coreRevisions) coreRevisions.sort((a, b) => a.day - b.day || QBY[a.id].order - QBY[b.id].order || a.off - b.off);
   const coreAvgCap = coreEndDay || coreLastDay;
   const coreAvg = pick => { const g = coreDaysArr.filter(x => pick(x) && x.d <= coreAvgCap); const f = k => g.length ? g.reduce((a, x) => a + x[k], 0) / g.length : 0; return { days: g.length, nCore: f('nCore'), min: f('min'), budget: f('budget') }; };
   const coreTodayIdx = coreStart ? diffDays(coreStart, today) + 1 : null;
@@ -607,7 +667,7 @@ function buildSchedule() {
     overBudget: windowTight, windowTight, weekday: avg(x => !x.we), weekend: avg(x => x.we),
     avgPace: N / (endDay || dsaDays), endIgnored: !!(s.endDate && !start),
     coreStart, coreEnd: coreCalendarEnd || (coreStart ? addDays(coreStart, coreLastDay - 1) : null),
-    coreDays: coreEndDay || coreLastDay, coreLastDay, coreDay, corePlanDays: coreDaysArr, coreTodayIdx, coreEndDay,
+    coreDays: coreEndDay || coreLastDay, coreLastDay, coreDay, corePlanDays: coreDaysArr, coreRevisions: coreRevisions || [], coreTodayIdx, coreEndDay,
     coreOverBudget: coreWindowTight, coreWindowTight, coreWeekday: coreAvg(x => !x.we), coreWeekend: coreAvg(x => x.we),
     coreEndIgnored: !!(s.coreEndDate && !coreStart) };
   return schedule;
@@ -622,7 +682,14 @@ function dayLabel(d) { return schedule.start ? shortDate(addDays(schedule.start,
 function dayLong(d) { return schedule.start ? `Day ${d} · ${longDate(addDays(schedule.start, d - 1))}` : `Day ${d} · ${WDL[wdOfDay(d, null, state.settings)]}`; }
 function fmtMin(m) { m = Math.round(m); const h = Math.floor(m / 60), r = m % 60; return h ? `${h}h${r ? ' ' + r + 'm' : ''}` : `${r} min`; }
 function revLabel(r) { return `R${r.n} · D+${r.off}`; }
-function revFrom(r) { const shift = r.day - r.ideal; return `${esc(dayLabel(r.from))}${shift ? ` · moved ${shift > 0 ? '+' : ''}${shift} day${Math.abs(shift) === 1 ? '' : 's'}${dayInfo(r.day) && dayInfo(r.day).we ? ' to the weekend' : ''}` : ''}`; }
+function revDayLabel(d, cal) { return cal === 'core' ? coreDayLabel(d) : dayLabel(d); }
+function revDayLong(d, cal) { return cal === 'core' ? coreDayLong(d) : dayLong(d); }
+function revFrom(r) {
+  const cal = r.cal || 'dsa';
+  const shift = r.day - r.ideal;
+  const di = cal === 'core' ? coreDayInfo(r.day) : dayInfo(r.day);
+  return `${esc(revDayLabel(r.from, cal))}${shift ? ` · moved ${shift > 0 ? '+' : ''}${shift} day${Math.abs(shift) === 1 ? '' : 's'}${di && di.we ? ' to the weekend' : ''}` : ''}`;
+}
 
 /* ---------- counts ---------- */
 function pct(a, b) { return b ? Math.round(100 * a / b) : 0; }
@@ -690,10 +757,11 @@ function todayCard() {
     if (ct < 1) h += `<div class="today"><h3>Core pass starts ${longDate(schedule.coreStart)}</h3><div class="muted">${CORE.length} core questions over ${schedule.coreDays} days.</div></div>`;
     else {
       const coreT = CORE.filter(id => schedule.coreDay[id] === ct);
+      const coreRevDue = (schedule.coreRevisions || []).filter(r => r.day === ct && !state.doneRev[r.key]);
       const di = coreDayInfo(ct);
       h += `<div class="today"><h3>Core · ${esc(coreDayLong(ct))}${di ? ` · about ${fmtMin(di.min)}` : ''}</h3>`;
       if (ct > schedule.coreLastDay) h += '<div class="muted">The core plan has finished.</div>';
-      else if (coreT.length) h += `<div class="muted">${coreT.length} core question${coreT.length === 1 ? '' : 's'} today.</div>`;
+      else h += `<div class="muted">${coreT.length} new core · ${coreRevDue.length} revision${coreRevDue.length === 1 ? '' : 's'} today.</div>`;
       h += `<button class="btn small" type="button" data-tab-go="today-core">Open Today Core</button></div>`;
     }
   }
@@ -755,11 +823,18 @@ function todayPlanCore() {
   const cap = Math.min(t, schedule.coreLastDay);
   const items = [];
   if (mode !== 'after') {
+    (schedule.coreRevisions || []).forEach(r => { if (r.day === t) items.push({ kind: 'rev', q: QBY[r.id], r, done: !!state.doneRev[r.key] }); });
     CORE.forEach(id => { if (schedule.coreDay[id] === t) items.push({ kind: 'core', q: QBY[id], done: qDone(id) }); });
-    items.sort((a, b) => a.q.order - b.q.order);
+    items.sort((a, b) => {
+      if (a.kind === 'rev' && b.kind !== 'rev') return -1;
+      if (a.kind !== 'rev' && b.kind === 'rev') return 1;
+      if (a.kind === 'rev' && b.kind === 'rev') return a.r.from - b.r.from || a.r.off - b.r.off || a.q.order - b.q.order;
+      return a.q.order - b.q.order;
+    });
   }
   const over = [];
   CORE.forEach(id => { if (schedule.coreDay[id] < cap + (mode === 'after' ? 1 : 0) && !qDone(id)) over.push({ kind: 'core', q: QBY[id], day: schedule.coreDay[id] }); });
+  (schedule.coreRevisions || []).forEach(r => { if (r.day < cap + (mode === 'after' ? 1 : 0) && !state.doneRev[r.key]) over.push({ kind: 'rev', q: QBY[r.id], r, day: r.day }); });
   over.sort((a, b) => a.day - b.day || a.q.order - b.q.order);
   return { t, mode, items, over, done: items.filter(i => i.done).length, track: 'core' };
 }
@@ -781,7 +856,7 @@ function todayRow(it, showDay) {
     <td class="qn">${link(q)}${q.imp === 'M' ? '<span class="must">Must</span>' : ''}${it.kind === 'core' && CORE_ESSENTIAL.has(q.id) ? '<span class="essential">Essential</span>' : ''}${tag}
       ${revMeta}<span class="tmeta">${esc(PAT[q.patternKey].name)} › ${esc(sub ? sub.name : '')}</span>${rel}</td>
     <td class="d"><span class="df ${q.diff}">${DIFF[q.diff]}</span><span class="mn">${itemMin(it)} min</span></td>
-    <td class="tg">${showDay ? `<span class="dy-l">${esc(it.kind === 'core' ? coreDayLabel(it.day) : dayLabel(it.day))}</span>` : ''}<button type="button" class="btn small" data-guide="${esc(q.subKey)}">Guide</button></td></tr>`;
+    <td class="tg">${showDay ? `<span class="dy-l">${esc(it.kind === 'rev' && it.r.cal === 'core' ? coreDayLabel(it.day) : it.kind === 'core' ? coreDayLabel(it.day) : dayLabel(it.day))}</span>` : ''}<button type="button" class="btn small" data-guide="${esc(q.subKey)}">Guide</button></td></tr>`;
 }
 function renderTodayDsa(tp) {
   const { t, mode, items, over } = tp;
@@ -823,12 +898,12 @@ function renderTodayCore(tp) {
   const di = coreDayInfo(t);
   const we = di ? di.we : false;
   const dayTxt = schedule.coreStart ? `Core · Day ${t} of ${schedule.coreLastDay} · ${esc(longDate(addDays(schedule.coreStart, t - 1)))}` : `Core · Day ${t} of ${schedule.coreLastDay} · ${WDL[wdOfDay(t, null, s)]}`;
-  const coreItems = items.filter(i => i.kind === 'core');
+  const coreItems = items.filter(i => i.kind === 'core'), rv = items.filter(i => i.kind === 'rev');
   const planned = items.reduce((a, i) => a + itemMin(i), 0);
   const left = items.filter(i => !i.done).reduce((a, i) => a + itemMin(i), 0);
   const budget = di ? di.budget : Math.round((we ? s.weHours : s.wdHours) * 60);
   h += `<div class="tday" id="todayCoreHead"><div class="tday-top"><h2>${mode === 'after' ? 'Core finished' : dayTxt}${mode !== 'after' ? `<span class="wk ${we ? 'we' : ''}">${we ? 'Weekend' : 'Weekday'}</span>` : ''}</h2><span class="tcount"><b id="todayCoreDone">${tp.done}</b>/<span id="todayCoreTotal">${items.length}</span> done</span></div>${bar(tp.done, items.length, 'green')}`;
-  if (mode !== 'after') h += `<p class="tplan">About <b>${fmtMin(planned)}</b> of ${fmtMin(budget)} budget${left && left !== planned ? ` · ${fmtMin(left)} left` : ''} · <span class="chip core">${coreItems.length} core</span></p>`;
+  if (mode !== 'after') h += `<p class="tplan" id="todayCoreMin">About <b>${fmtMin(planned)}</b> of ${fmtMin(budget)} budget${left && left !== planned ? ` · ${fmtMin(left)} left` : ''} · <span class="chip rev">${rv.length} revision${rv.length === 1 ? '' : 's'}</span> <span class="chip core">${coreItems.length} new core</span></p>`;
   if (mode === 'nodate-done') h += `<p class="muted tnote">Core day ${t} is finished. <button class="btn small" type="button" id="todayCoreNext">Start Core Day ${t + 1} now</button></p>`;
   if (mode === 'nodate' || mode === 'nodate-done') h += `<p class="muted tnote">No core start date — separate Day 1 … N. Set <b>Core pass dates</b> in Settings.</p>`;
   if (mode === 'before') h += `<p class="muted tnote">Core pass starts on ${esc(longDate(schedule.coreStart))}.</p>`;
@@ -836,11 +911,16 @@ function renderTodayCore(tp) {
   h += '</div>';
   const table = list => `<table class="qt tt"><tbody>${list.map(i => todayRow(i, false)).join('')}</tbody></table>`;
   if (mode !== 'after') {
-    if (coreItems.length) h += `<div class="tsec" id="todayCoreNew"><h3>Core questions today <span class="muted">${coreItems.filter(i => i.done).length} / ${coreItems.length}</span></h3>${table(coreItems)}</div>`;
-    else h += '<div class="tsec"><p class="muted tnote">No core questions scheduled for today.</p></div>';
+    const byType = REV_OFFSETS.map((o, i) => { const n = rv.filter(x => x.r.off === o).length; return `<span class="chip rv-t r${i + 1}${n ? '' : ' zero'}">R${i + 1} · D+${o}: ${n}</span>`; }).join(' ');
+    h += `<div class="tsec trev" id="todayCoreRev"><h3>Core revisions today <span class="muted">${rv.filter(i => i.done).length} / ${rv.length}</span></h3>
+      <div class="rv-types">${byType}</div>
+      ${rv.length ? `<p class="muted tnote" style="margin:.2rem 0 .45rem">About ${s.minRev} min each — do these before new core questions.</p>${table(rv)}` : '<p class="muted tnote" id="todayCoreNoRev">No core revisions due today.</p>'}</div>`;
+    if (coreItems.length) h += `<div class="tsec" id="todayCoreNew"><h3>New core questions <span class="muted">${coreItems.filter(i => i.done).length} / ${coreItems.length}</span></h3>${table(coreItems)}</div>`;
+    else if (!rv.length) h += '<div class="tsec"><p class="muted tnote">No core tasks scheduled for today.</p></div>';
   }
   if (over.length) {
-    h += `<details class="tsec tover" id="todayCoreOver"${todayCoreOverOpen ? ' open' : ''}><summary><h3>Core overdue <span class="over-n">${over.length}</span></h3></summary><table class="qt tt"><tbody>${over.map(i => todayRow(i, true)).join('')}</tbody></table></details>`;
+    const oq = over.filter(i => i.kind === 'core').length, orv = over.filter(i => i.kind === 'rev').length;
+    h += `<details class="tsec tover" id="todayCoreOver"${todayCoreOverOpen ? ' open' : ''}><summary><h3>Core overdue <span class="over-n">${over.length}</span> <span class="muted">${oq} new · ${orv} revision${orv === 1 ? '' : 's'}</span></h3></summary><table class="qt tt"><tbody>${over.map(i => todayRow(i, true)).join('')}</tbody></table></details>`;
   } else h += '<p class="muted" style="font-size:.84rem">No core overdue.</p>';
   return h;
 }
@@ -1010,7 +1090,7 @@ function renderSettings() {
     <div class="card"><h3>Core pass dates</h3>
       <label for="sCoreStart">Core start date</label><input type="date" id="sCoreStart" value="${esc(s.coreStartDate)}">
       <label for="sCoreEnd">Finish core list by (optional)</label><input type="date" id="sCoreEnd" value="${esc(s.coreEndDate)}">
-      <p class="muted">Independent calendar for the ${CORE.length} core questions (<b>${CORE_ESSENTIAL.size} marked Essential</b> from NeetCode 150 / GFG / 2025 placement lists). Daily tasks: <b>Today Core</b> tab.</p>
+      <p class="muted">Independent calendar for the ${CORE.length} core questions (<b>${CORE_ESSENTIAL.size} marked Essential</b>). New core + <b>core revisions</b> (D+1 / D+3 / D+7 / D+21) on <b>Today Core</b> — separate from DSA revision checkboxes.</p>
       ${sc.coreEndIgnored ? '<p class="muted">Core finish date is used once a core start date is set.</p>' : ''}
       ${coreRange}${coreWarn}
       <table class="avg"><thead><tr><th></th><th>Core / day</th><th>Revisions</th><th>Time / day</th><th>Budget</th></tr></thead><tbody>${rowCore('Weekday', sc.coreWeekday)}${rowCore('Weekend', sc.coreWeekend)}</tbody></table>
@@ -1330,7 +1410,7 @@ $('#btnMenu').addEventListener('click', () => $('#sidebar').classList.toggle('op
 /* ---------- test hook ---------- */
 window.__DSA__ = {
   todayPlanDsa: () => { const p = todayPlanDsa(); return { t: p.t, mode: p.mode, items: p.items.length, done: p.done, over: p.over.length, newIds: p.items.filter(i => i.kind === 'q').map(i => i.q.id), revKeys: p.items.filter(i => i.kind === 'rev').map(i => i.r.key) }; },
-  todayPlanCore: () => { const p = todayPlanCore(); return { t: p.t, mode: p.mode, items: p.items.length, done: p.done, over: p.over.length, coreIds: p.items.map(i => i.q.id) }; },
+  todayPlanCore: () => { const p = todayPlanCore(); return { t: p.t, mode: p.mode, items: p.items.length, done: p.done, over: p.over.length, coreIds: p.items.filter(i => i.kind === 'core').map(i => i.q.id), revKeys: p.items.filter(i => i.kind === 'rev').map(i => i.r.key) }; },
   todayPlan: () => window.__DSA__.todayPlanDsa(),
   get state() { return state; },
   get schedule() { return schedule; },
